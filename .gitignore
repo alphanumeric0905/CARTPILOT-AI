@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+server/data/db.json
+server/data/imageIndex.json
+server/data/*.tmp
+server/uploads/*
+!server/uploads/.gitkeep
+*.log
+.DS_Store
