@@ -2,6 +2,7 @@ import { formatINR } from '../utils/ids.js';
 import { checkBasketCompatibility } from './compatibilityEngine.js';
 import { scoreProductFit, scoreBasketFit } from './scoringEngine.js';
 import { generateText, isLlmConfigured } from './llmClient.js';
+import { classifyRequestScope, generateDynamicCollectionSlots } from './catalogExplorer.js';
 
 export const ALL_CATEGORIES = [
   'laptops', 'smartphones', 'tablets', 'monitors', 'keyboards', 'mice', 'webcams', 'chairs', 'docks',
@@ -391,6 +392,24 @@ function parseOwnedAndExcluded(text, useCase) {
         ownedLabels.add(slot.label);
       }
     }
+
+    // Also capture raw excluded nouns (e.g. "without mirrors", "skip vases", "exclude kettles")
+    // so dynamic broad exploration works for ANY catalogue item even outside SLOT_LIBRARY!
+    const rawExMatch = clause.match(/(?:without|skip(?:\s+the)?|exclude|excluding|no\s+need\s+for|already\s+(?:have|own|got)|don'?t\s+(?:recommend|suggest|include|add|need)|do\s+not\s+(?:recommend|suggest|include|add|need))\s+(?:a|an|any|another|the|my)?\s*([a-z][a-z\s-]{2,28})/g);
+    if (rawExMatch) {
+      const filler = new Set(['one', 'more', 'other', 'items', 'item', 'products', 'product', 'anything', 'things', 'stuff', 'please', 'thanks', 'for', 'and', 'but']);
+      for (const phrase of rawExMatch) {
+        const words = phrase
+          .replace(/^(?:without|skip(?:\s+the)?|exclude|excluding|no\s+need\s+for|already\s+(?:have|own|got)|don'?t\s+(?:recommend|suggest|include|add|need)|do\s+not\s+(?:recommend|suggest|include|add|need))\s+(?:a|an|any|another|the|my)?\s*/i, '')
+          .split(/[\s,]+/)
+          .map((w) => w.trim())
+          .filter((w) => w.length >= 3 && !filler.has(w));
+        for (const w of words) {
+          excludedTerms.push(w);
+          if (w.endsWith('s') && w.length > 3 && !w.endsWith('ss')) excludedTerms.push(w.slice(0, -1));
+        }
+      }
+    }
   }
 
   // Also catch explicit "no <brand>" anywhere in text
@@ -412,7 +431,7 @@ function parseRequestedCount(text) {
   return m ? Number(m[1]) : 0;
 }
 
-export function deterministicParseGoal(goalText = '') {
+export function deterministicParseGoal(goalText = '', products = []) {
   const text = String(goalText || '').trim();
   const lower = text.toLowerCase();
 
@@ -531,6 +550,75 @@ export function deterministicParseGoal(goalText = '') {
     usedSlotKeys.add(bp.key);
   }
 
+  // Detect whether customer wants ONE specific product vs a MULTI-PRODUCT collection/basket
+  const requestScope = classifyRequestScope(text, finalRequested);
+
+  // A broad/plural single-category request (e.g. "suggest some home decor items", "some watches",
+  // "suggest some laptops products") should NOT trap Mission Mode into returning just 1 item!
+  const BROAD_SLOTS = new Set([
+    'decor', 'furniture', 'skincare', 'charger', 'watch', 'sneakers', 'bag',
+    'jewellery', 'sunglasses', 'perfume', 'audio', 'laptop', 'smartphone', 'tablet',
+    'monitor', 'keyboard', 'mouse', 'webcam', 'chair', 'dock', 'helmet_auto',
+  ]);
+  const specificSubItemMentioned = /\b(vase|table lamp|floor lamp|mirror|candle|cushion|pillow|sofa|bed|wardrobe|serum|sunscreen|lipstick|mascara|gan charger|power bank|smartwatch|analog watch|running shoe|backpack|handbag|necklace|earring|bracelet)\b/i.test(positiveText);
+  const hasExplicitPluralWord = /\b(some|several|multiple|various|different|collection|options|ideas|items|products|list|accessories|essentials)\b/i.test(lower);
+  const onlyBroadSingleSlot =
+    finalRequested.length === 1 &&
+    BROAD_SLOTS.has(finalRequested[0].key) &&
+    !specificSubItemMentioned &&
+    (hasExplicitPluralWord || !/\b(a|an|one)\b/i.test(positiveText));
+
+  // Dynamic, catalogue-driven multi-item exploration:
+  // Works universally for EVERY existing & future category/subcategory whenever the user asks
+  // for a collection, plural items, room/workspace makeover, or open-ended broad goal!
+  let dynamicPrimaryCats = [];
+  const wantsDynamicExpansion =
+    products.length > 0 &&
+    requestScope === 'collection' &&
+    (
+      (useCase === 'everyday' && (recommendedSlots.length === 0 || onlyBroadSingleSlot || finalRequested.length === 0)) ||
+      (onlyBroadSingleSlot && recommendedSlots.length === 0) ||
+      (recommendedSlots.length === 0 && /\b(suggest|other|useful|more|also|too|else|complete|setup|everything|decorate|organize|improve|upgrade|prepare)\b/i.test(lower))
+    );
+
+  if (wantsDynamicExpansion) {
+    // Release broad single catch-all slot so the explorer covers ALL diverse subcategories/types in that category
+    const preservedRequested = onlyBroadSingleSlot ? [] : finalRequested;
+    const dyn = generateDynamicCollectionSlots({
+      goalText: text,
+      products,
+      existingSlots: preservedRequested,
+      ownedSlotKeys,
+      ownedTerms: excludedTerms,
+      excludedTerms,
+      audience,
+      desiredCount: requestedCount,
+      targetRecommended: preservedRequested.length > 0 ? Math.max(2, 5 - preservedRequested.length) : 4,
+      targetOptional: 2,
+    });
+    if (dyn.recommendedSlots.length > 0 || dyn.optionalSlots.length > 0) {
+      if (onlyBroadSingleSlot) finalRequested = [];
+      for (const rs of dyn.recommendedSlots) {
+        if (!usedSlotKeys.has(rs.key)) {
+          recommendedSlots.push(rs);
+          usedSlotKeys.add(rs.key);
+        }
+      }
+      for (const os of dyn.optionalSlots) {
+        if (!usedSlotKeys.has(os.key)) {
+          optionalSlots.push(os);
+          usedSlotKeys.add(os.key);
+        }
+      }
+      dynamicPrimaryCats = dyn.primaryCats || [];
+    }
+  } else if (requestScope === 'single' && finalRequested.length === 1 && useCase !== 'programming' && useCase !== 'photography') {
+    // Respect single-product intent: do NOT bloat "find a wireless mouse" or "recommend a table lamp"
+    // into a multi-item setup basket!
+    recommendedSlots.length = 0;
+    optionalSlots.length = 0;
+  }
+
   // Combine basket slots (requested + recommended) — optional slots stay opt-in so we never bloat total!
   const plannedSlots = [...finalRequested, ...recommendedSlots];
   const mandatoryCategories = [...new Set(finalRequested.map((s) => s.category))];
@@ -604,10 +692,16 @@ export function deterministicParseGoal(goalText = '') {
   // Detect explicit "premium" preference so Balanced/Premium reflect user intent
   const prefersPremium = /\b(premium|best|flagship|top[- ]tier|high[- ]end|pro)\b/.test(lower);
 
+  const dynamicObjective =
+    useCase === 'everyday' && dynamicPrimaryCats.length > 0
+      ? `${dynamicPrimaryCats[0].replace(/-/g, ' ').replace(/\b\w/g, (m) => m.toUpperCase())} Collection`
+      : null;
+
   return {
     originalGoal: text,
-    objective: objLabels[useCase] || 'Personalized Shopping Basket',
+    objective: dynamicObjective || objLabels[useCase] || 'Personalized Shopping Basket',
     useCase,
+    requestScope,
     audience,
     // ZERO hidden default budget!
     budgetMode: budgetInfo.budgetMode,
@@ -639,6 +733,9 @@ function serializeSlot(s) {
     label: s.label,
     category: s.category,
     domain: s.domain || null,
+    dynamic: Boolean(s.dynamic),
+    anchorProductId: s.anchorProductId || null,
+    clusterTerms: s.clusterTerms || [],
     role: s.role || 'recommended',
     originLabel: s.originLabel || 'Recommended by CartPilot',
     whySuggested: s.whySuggested || '',
@@ -647,8 +744,8 @@ function serializeSlot(s) {
   };
 }
 
-export async function parseShoppingGoal(goalText, overrides = {}) {
-  const base = deterministicParseGoal(goalText);
+export async function parseShoppingGoal(goalText, overrides = {}, products = []) {
+  const base = deterministicParseGoal(goalText, products);
 
   // Optional LLM enrichment when key configured — always validated against SLOT_LIBRARY & real catalogue!
   if (isLlmConfigured() && String(goalText || '').trim().length > 10) {
@@ -771,15 +868,32 @@ function findCandidatesForSlot(slot, products, req, strategy) {
       ? Math.max(200, Math.round(req.targetBudget / Math.max(1, (req.plannedSlots || []).length)))
       : null;
 
-  const scored = pool.map((p) => ({
-    product: p,
-    fit: scoreProductFit(p, req, referenceCap),
-  }));
+  const scored = pool.map((p) => {
+    let clusterBoost = 0;
+    if (slot.dynamic) {
+      const hay = `${p.name} ${p.subcategory || ''} ${(p.tags || []).join(' ')}`.toLowerCase();
+      if (slot.anchorProductId && p.id === slot.anchorProductId) clusterBoost += 40;
+      if (Array.isArray(slot.clusterTerms) && slot.clusterTerms.some((t) => t && hasWord(hay, t))) {
+        clusterBoost += 22;
+      }
+    }
+    return {
+      product: p,
+      fit: scoreProductFit(p, req, referenceCap),
+      _clusterBoost: clusterBoost,
+    };
+  });
 
   const suitable = scored.filter((x) => x.fit.suitable);
   const finalPool = suitable.length > 0 ? suitable : scored;
 
   return finalPool.sort((a, b) => {
+    if (slot.dynamic && strategy === 'balanced' && b._clusterBoost !== a._clusterBoost) {
+      return b._clusterBoost - a._clusterBoost;
+    }
+    if (slot.dynamic && (a._clusterBoost >= 22) !== (b._clusterBoost >= 22)) {
+      return b._clusterBoost - a._clusterBoost;
+    }
     if (strategy === 'value') {
       return a.product.price - b.product.price || b.fit.score - a.fit.score;
     }
@@ -1128,7 +1242,7 @@ function buildSlotBasedBasket({ strategy, title, tagline, req, products, lockedM
 }
 
 export async function generateMissionBaskets({ goalText, products, overrides = {}, lockedMap = {}, quantityMap = {} }) {
-  const requirements = await parseShoppingGoal(goalText, overrides);
+  const requirements = await parseShoppingGoal(goalText, overrides, products);
 
   const strategies = [
     {
