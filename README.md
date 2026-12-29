@@ -1,5 +1,9 @@
 # CartPilot AI — Shop by Goal, Not by Keywords
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-46E3B7?style=for-the-badge&logo=render&logoColor=white)](https://cartpilot-ai-w0rc.onrender.com/)
+
+**Live Demo:** https://cartpilot-ai-w0rc.onrender.com/ *(Free-tier instance may take ~30–60s to wake up on the first load.)*
+
 Complete full-stack AI-powered e-commerce platform combining traditional online shopping with Goal-to-Basket Mission Mode, deterministic Requirement Fit Scores, structured Product Compatibility checks, Voice Shopping, Visual Image Search, AI Review Intelligence, Saved Mission Snapshot Revalidation, Context-Aware AI Shopping Assistant, Razorpay + Verified Demo Payments, and a Protected Admin Dashboard.
 
 ---
